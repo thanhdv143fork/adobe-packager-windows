@@ -3,6 +3,27 @@
 1. You need Python environment to run the commands.
 2. Go to ```https://www.python.org/downloads/``` and install the latest version.
 
+## GUI
+
+```
+pip install -r requirements.txt
+python gui.py
+```
+
+1. **Products**: tick products, pick a version and the install language.
+2. **Installer**: Set-up.exe is picked automatically (the newest bundled version whose Creative Cloud packages Adobe still hosts). One product creates `Driver.xml`, several create a suite (`SuiteInfo.xml`).
+3. **Build**: the output folder ends up with `Set-up.exe`, `packages`, `products` and `resources`. Run Set-up.exe to install.
+
+Cancelled downloads resume when you start again (keep "Resume downloads" on).
+
+Build a standalone app (`dist/AdobePackager/AdobePackager.exe`):
+```
+pip install -r requirements.txt pyinstaller
+python build_exe.py
+```
+
+Tests: `python -m unittest discover -s tests`
+
 ## Usage
 
 ```

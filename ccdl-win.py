@@ -4,24 +4,16 @@ This is the Adobe Offline Package downloader for Windows.
 Download package only! (except acrobat pro) Installer not included
 
 Based on https://github.com/Drovosek01/adobe-packager
+
+Interactive CLI front-end; the download logic lives in core/.
 """
 
 import os
-import io
-import string
-import random
 import argparse
-import json
-import locale
-import ctypes
 import sys
-import operator
-from pathlib import Path
-from collections import OrderedDict
-from xml.etree import ElementTree as ET
 
 try:
-    import requests
+    import requests  # noqa: F401
 except ImportError:
     sys.exit(
         """You need requests module!
@@ -30,7 +22,7 @@ except ImportError:
     )
 
 try:
-    from tqdm.auto import tqdm
+    import tqdm  # noqa: F401
 except ImportError:
     sys.exit(
         """You need tqdm module!
@@ -38,27 +30,16 @@ except ImportError:
         or run: pip3 install tqdm."""
     )
 
+from core import products as P
+from core.catalog import (Context, PLATFORMS, app_products, downloadable_versions,
+                          get_last_version, get_products, os_ui_language)
+from core.common import PackagerError, TqdmReporter
 
 SCRIPT_NAME = "Adobe CC Packages Downloader For Windows"
-VERSION_STR = "1.2.1"
+VERSION_STR = "1.3.0"
 CODE_QUALITY = "Really_AWFUL"
 
-ADOBE_PRODUCTS_XML_URL = "https://prod-rel-ffc-ccm.oobesaas.adobe.com/adobe-ffc-external/core/v{urlVersion}/products/all?channel=ccm&channel=sti&platform={reqPlatforms}&productType=Desktop&_type=xml"
-ADOBE_APPLICATION_JSON_URL = "https://cdn-ffc.oobesaas.adobe.com/core/v3/applications"
-
-ADOBE_REQ_HEADERS = {
-    "X-Adobe-App-Id": "accc-hdcore-desktop",
-    "User-Agent": "Adobe Application Manager 2.0",
-    "X-Api-Key": "CC_HD_ESD_1_0",
-    "Cookie": "fg="
-    + "".join(random.choice(string.ascii_uppercase + string.digits)
-              for _ in range(26))
-    + "======",
-}
-
-ADOBE_DL_HEADERS = {"User-Agent": "Creative Cloud"}
-
-session = requests.sessions.Session()
+reporter = TqdmReporter()
 
 
 def show_info(name: str, version: str, pad: int, bdr: str) -> None:
@@ -140,11 +121,6 @@ def questiony(question: str) -> bool:
     return reply in ("", "y")
 
 
-def get_winver() -> str:
-    winVer = sys.getwindowsversion()
-    return "{}.{}.{}".format(winVer.major, winVer.minor, winVer.build)
-
-
 def set_url_version(args: argparse.Namespace) -> str:
     """Set url version for downloading ffc.xml"""
     urlVersion = None
@@ -186,14 +162,9 @@ def set_url_version(args: argparse.Namespace) -> str:
 
 def set_app_platform(args: argparse.Namespace) -> str:
     """Set application platform"""
-    winPlatforms = {
-        "win32": "32 Bit Windows",
-        "win64": "64 Bit Windows",
-        "winarm64": "Windows ARM",
-    }
     appPlatform = None
     if args.appPlatform:
-        if args.appPlatform in winPlatforms:
+        if args.appPlatform in PLATFORMS:
             appPlatform = args.appPlatform
             print(f"\nUsing provided windows platform: {appPlatform}")
         else:
@@ -204,7 +175,7 @@ def set_app_platform(args: argparse.Namespace) -> str:
 
     while not appPlatform:
         print("Available Platforms")
-        for p, v in winPlatforms.items():
+        for p, v in PLATFORMS.items():
             print("[{}]{}{}".format(p, (12 - len(p)) * " ", v))
 
         val = (
@@ -213,7 +184,7 @@ def set_app_platform(args: argparse.Namespace) -> str:
             )
             or "win64"
         )
-        if val in winPlatforms:
+        if val in PLATFORMS:
             appPlatform = val
         else:
             print(f"Invalid platform: {val}\n")
@@ -221,9 +192,8 @@ def set_app_platform(args: argparse.Namespace) -> str:
     return appPlatform
 
 
-def set_config() -> dict:
+def set_config() -> tuple[dict, Context]:
     """Set configuration data from arguments"""
-    # get arguments
     args = get_arguments()
 
     reqUrlVer = set_url_version(args)
@@ -231,235 +201,33 @@ def set_config() -> dict:
     print(
         f"\nPrepare to download {reqAppPlatform} products form url version {reqUrlVer}")
 
-    if args.Auth:
-        ADOBE_REQ_HEADERS["Authorization"] = args.Auth
-
-    allowedPlatforms = [reqAppPlatform]
-    urlPlatforms = reqAppPlatform
-    if reqAppPlatform == "win64":
-        allowedPlatforms.append("win32")
-        urlPlatforms += ",win32"
-
     # destination dir
     if args.destination:
         print(f"\nUsing provided destination: {args.destination}")
         dest = args.destination
     else:
-        dest = os.path.dirname(os.path.realpath(__name__))
+        dest = os.getcwd()
 
     # create products directory
     prodDir = os.path.join(dest, "products")
     os.makedirs(prodDir, exist_ok=True)
 
-    winver = get_winver()
+    ctx = Context(product_dir=prodDir, url_ver=reqUrlVer, platform=reqAppPlatform,
+                  skip_existing=args.skipExisting, icons=args.productIcons, auth=args.Auth)
+
     print(
-        f"\nSet windows version to {winver}. You may not install or run products on Windows version below: {winver}!")
+        f"\nSet windows version to {ctx.os_version}. You may not install or run products on Windows version below: {ctx.os_version}!")
 
     print(f"\nDownloaded files will be saved in: {prodDir}")
 
-    return {
-        "reqUrlVer": reqUrlVer,
-        'urlPlatforms': urlPlatforms,
-        "reqAppPlatform": reqAppPlatform,
-        "allowedPlatforms": allowedPlatforms,
-        "downIcons": args.productIcons,
+    cfg = {
         "noRepeat": args.noRepeatPrompt,
         "osLang": args.osLanguage,
         "reqLang": args.installLanguage,
         "toDown": args.sapCode,
         "reqVer": args.version,
-        "productDir": prodDir,
-        "skip": args.skipExisting,
-        "osVersion": winver
     }
-
-
-def create_xml(name: str, data) -> None:
-    """Write data to xml file"""
-    with open(name, "wb+") as f:
-        f.write(data)
-
-
-def create_json(name: str, data) -> None:
-    """Write data to json file"""
-    with open(name, "w") as f:
-        json.dump(data, f)
-
-
-def append_file(name: str, data: str | None) -> None:
-    """Append data to existing file"""
-    with open(name, "a+", encoding='utf-8') as f:
-        if data is not None:
-            f.write(data + "\n")
-
-
-def download_data(url: str, header: dict) -> bytes:
-    """Get raw data"""
-    try:
-        response = session.get(url, stream=True, headers=header)
-        response.encoding = "utf-8"
-        response.raise_for_status()
-
-        total_size = int(response.headers.get("content-length", 0))
-        chunk_size = 1024  # 1 KB chunks
-        mem_file = io.BytesIO()
-        with tqdm(total=total_size or None, unit="B", unit_scale=True, unit_divisor=1024) as pbar:
-            for chunk in response.iter_content(chunk_size=chunk_size):
-                mem_file.write(chunk)
-                pbar.update(len(chunk))
-
-        downData = mem_file.getvalue()
-        mem_file.close()
-
-    except requests.exceptions.HTTPError as err_h:
-        print(f"Connection error occurred: {err_h}")
-
-    except requests.exceptions.RequestException as err_r:
-        print(f"Unexpected error occurred: {err_r}")
-
-    else:
-        return downData
-
-    # exit on download error
-    sys.exit("\nCannot download data!")
-
-
-def download_json(url: str, header: dict, file: str | None = None) -> dict:
-    """Download json data(use filename for testing)"""
-    if file and Path(file).is_file():
-        with open(file, "r") as f:
-            return json.load(f)
-
-    jsonData = download_data(url, header)
-
-    if file:
-        create_json(file, json.loads(jsonData.decode('utf-8')))
-
-    return json.loads(jsonData.decode('utf-8'))
-
-
-def download_xml(url: str, header: dict, file=None) -> ET.ElementTree:
-    """Download xml data(use filename for testing)"""
-    if file and Path(file).is_file():
-        return ET.parse(file)
-
-    xmlData = download_data(url, header)
-
-    if file:
-        create_xml(file, xmlData)
-
-    return ET.fromstring(xmlData)
-
-
-def product_icons(elem: dict) -> list[str]:
-    """Get icons for product"""
-    productIcons = []
-    if len(elem.find("productIcons")):
-        for icon in elem.findall("productIcons/icon"):
-            productIcons.append(icon.text)
-    return productIcons
-
-
-def product_languages(elem: dict) -> list[str]:
-    """Get supported language for product"""
-    supportedLang = []
-    if len(elem.find("locales")):
-        for locale in elem.findall("locales/locale"):
-            supportedLang.append(locale.get("name"))
-    return supportedLang
-
-
-def get_products(cfg: dict) -> dict:
-    """Get all product and dependencies list"""
-    # get products.xml
-    products_xml_url = ADOBE_PRODUCTS_XML_URL.format(
-        urlVersion=cfg["reqUrlVer"], reqPlatforms=cfg["urlPlatforms"]
-    )
-
-    print("\nDownloading all available products...")
-    productXml = download_xml(products_xml_url, ADOBE_REQ_HEADERS)
-
-    # add cdn address to config
-    cfg['cdn'] = productXml.find(".//*/cdn/secure").text
-
-    # parse xml data
-    allProducts = {}
-    for channel in productXml.findall(".//channel"):
-        appType = "dep"
-        if channel.attrib["name"] == "ccm":
-            appType = "app"
-
-        for product in channel.findall("./products/product"):
-            sapCode = product.get("id")
-            displayName = product.find("displayName").text
-            for plat in [
-                item
-                for item in product.findall("./platforms/platform")
-                if item.attrib["id"] in cfg["allowedPlatforms"]
-            ]:
-                appPlatform = plat.attrib["id"]
-                # platform filter for main app
-                if appType == "app" and appPlatform != cfg["reqAppPlatform"]:
-                    continue
-
-                if plat.findall(
-                    "./languageSet[@packageType='hdPackage']"
-                ) or plat.findall("./languageSet[@packageType='application']"):
-                    if not allProducts.get(sapCode):
-                        allProducts[sapCode] = {
-                            "appType": appType,
-                            "displayName": displayName,
-                            "sapCode": sapCode,
-                            "versions": OrderedDict(),
-                        }
-
-                    for ls in plat.findall("languageSet"):
-                        languageSet = ls.attrib
-                        productVersion = languageSet.get("productVersion")
-
-                        manifestURL = ls.find(".//manifestURL")
-                        if manifestURL is not None:
-                            manifestURL = manifestURL.text
-
-                        if (
-                            productVersion is None
-                            and ls.find(".//appVersion") is not None
-                        ):
-                            productVersion = ls.find(".//appVersion").text
-
-                        # check available languages using tutorial pages
-                        langList = product_languages(ls)
-                        if len(langList) == 1 and langList[0] == "mul":
-                            tutLangs = []
-                            for cEntries in product.findall("./custom-data/custom-entry"):
-                                eKey = cEntries.get("key")
-                                if "tutorialsPage_" in eKey:
-                                    tutLocale = eKey.split("_", 1)[1]
-                                    if tutLocale != "mul":
-                                        tutLangs.append(tutLocale)
-
-                            if tutLangs:
-                                langList = tutLangs
-
-                        # get product with version
-                        if productVersion is not None:
-                            allProducts[sapCode]["versions"][productVersion] = {
-                                "sapCode": sapCode,
-                                "displayName": displayName,
-                                "appPlatform": appPlatform,
-                                "productVersion": productVersion,
-                                "supportedLanguages": langList,
-                                "buildGuid": languageSet.get("buildGuid"),
-                                "manifestURL": manifestURL,
-                            }
-                            if cfg["downIcons"]:
-                                allProducts[sapCode]["versions"][productVersion]['productIcons'] = product_icons(
-                                    product)
-                        else:
-                            if int(cfg["reqUrlVer"]) >= 5:
-                                allProducts.pop(sapCode, None)
-
-    return allProducts
+    return cfg, ctx
 
 
 def select_product(allProducts: dict) -> str:
@@ -480,31 +248,12 @@ def select_product(allProducts: dict) -> str:
     return selectedProduct
 
 
-def get_last_version(versions: dict) -> str:
-    """Ge last version of selected product"""
-    last = None
-    for v in reversed(versions.values()):
-        if v["buildGuid"] is not None or v["manifestURL"] is not None:
-            last = v["productVersion"]
-        else:
-            print("\nCannot determine latest version!\n")
-    return last
-
-
 def show_avail_products(allProducts: dict) -> None:
     """Show available products list"""
-    availCodes = {}
-    for p in allProducts.values():
-        if p["appType"] == "app":
-            versions = p["versions"]
-            if get_last_version(versions):
-                availCodes[p["sapCode"]] = p["displayName"]
-    # print(f"{str(len(availCodes))} products found.")
-
     print("\n" + ("-" * 40))
     print("Available products and codes")
     print("-" * 40)
-    for s, d in availCodes.items():
+    for s, d in app_products(allProducts).items():
         print("[{}]{}{}".format(s, (10 - len(s)) * " ", d))
 
 
@@ -551,7 +300,7 @@ def download_list(allProducts: dict) -> list[str]:
     return codeList
 
 
-def select_app_version(product: dict, batch: bool) -> str:
+def select_app_version(product: dict, batch: bool) -> dict:
     """Select version for product"""
     availVer = product["versions"]
     version = None
@@ -568,14 +317,13 @@ def select_app_version(product: dict, batch: bool) -> str:
     if not version:
         lastVersion = None
         print("\nAvailable versions list")
-        for v in reversed(availVer.values()):
-            if v["buildGuid"] is not None or v["manifestURL"] is not None:
-                print(
-                    "{} for {} - {}".format(
-                        product["displayName"], v["appPlatform"], v["productVersion"]
-                    )
+        for v in reversed(downloadable_versions(product)):
+            print(
+                "{} for {} - {}".format(
+                    product["displayName"], v["appPlatform"], v["productVersion"]
                 )
-                lastVersion = v["productVersion"]
+            )
+            lastVersion = v["productVersion"]
 
         while version is None:
             val = (
@@ -629,6 +377,7 @@ def select_language(appLangs: list, defLang: str) -> str:
 
 def install_language(appLangs: list[str]) -> list[str]:
     """Set language for product"""
+    appLangs = list(appLangs)
     if "mul" in appLangs:
         appLangs[appLangs.index("mul")] = "all"
     else:
@@ -636,11 +385,7 @@ def install_language(appLangs: list[str]) -> list[str]:
             appLangs.append("all")
     appLangs.sort()
 
-    osLang = cfg["osLang"]
-    if osLang is None:
-        # Detecting current language.
-        windll = ctypes.windll.kernel32
-        osLang = locale.windows_locale[windll.GetUserDefaultUILanguage()]
+    osLang = cfg["osLang"] or os_ui_language()
 
     # if os language in supported languages
     defLang = "all"
@@ -682,8 +427,6 @@ def install_language(appLangs: list[str]) -> list[str]:
         if installLanguage == []:
             if questiony("\nNo language selected. Do you want to quit?"):
                 sys.exit("Bye!")
-        # update configuration
-        # cfg["reqLang"] = installLanguage
 
     else:
         installLanguage = [select_language(appLangs, defLang)]
@@ -691,560 +434,85 @@ def install_language(appLangs: list[str]) -> list[str]:
     return installLanguage
 
 
-def download_file(url: str, dest: str, prefix=None) -> bool:
-    """Download package file"""
-    filename = os.path.basename(url)
-    if prefix:
-        filename = prefix + filename
-
-    destDir = os.path.join(dest, filename)
-
-    try:
-        # get file size
-        response = session.head(url, stream=False, headers=ADOBE_DL_HEADERS)
-        lengthInBytes = int(response.headers.get("content-length", 0))
-
-        if (
-            cfg["skip"]
-            and os.path.isfile(destDir)
-            and os.path.getsize(destDir) == lengthInBytes
-        ):
-            print(f"\nDownloaded file seems OK, skipping...")
-            return True
-
-        # download file
-        response = session.get(url, stream=True, headers=ADOBE_REQ_HEADERS)
-
-        blockSize = 1024  # 1 Kilobyte
-        with tqdm(total=lengthInBytes, unit="iB", unit_scale=True) as pBar:
-            with open(destDir, "wb") as file:
-                for data in response.iter_content(blockSize):
-                    pBar.update(len(data))
-                    file.write(data)
-    except Exception as e:
-        print(f"An unexpected error occurred! {e}")
-    else:
-        return True
-
-    return False
-
-
-def download_icons(prodInfo: list) -> None:
-    """Download product icons"""
-    print("\nDownloading product icons...\n")
-
-    iconsDir = os.path.join(cfg["productDir"], "icons")
-    os.makedirs(iconsDir, exist_ok=True)
-
-    icons = prodInfo["productIcons"]
-    prefix = prodInfo["sapCode"].lower()
-
-    for url in icons:
-        download_file(url, iconsDir, prefix)
-
-
-def language_filter(pkgJson: dict | list, language: list) -> dict:
-    """Stripped out unnecessary data from json file"""
-    # Source - # https://stackoverflow.com/questions/71543579/python-find-and-replace-all-values-under-a-certain-key-in-a-nested-dictionary
-    # Posted by flakes
-    # Retrieved 2025-12-03, License - CC BY-SA 4.0
-    if "mul" in language or "all" in language:
-        return pkgJson
-
-    if isinstance(pkgJson, dict):
-        key = "Language"
-        # filter by locale
-        for k, v in pkgJson.items():
-            filtered = None
-            if k == key:
-                filtered = []
-                for lc in v:
-                    if lc["locale"] in language or lc["locale"] == "mul":
-                        filtered.append(lc)
-
-        # replace with filtered result
-        pkgJson = {
-            k: filtered if k == key and v else language_filter(v, language)
-            for k, v in pkgJson.items()
-        }
-
-    if isinstance(pkgJson, list):
-        pkgJson = [language_filter(v, language) for v in pkgJson]
-
-    return pkgJson
-
-
-def do_test(cond: str, key: str | list[str]) -> bool:
-    """Test condition based on condition strings"""
-    if "==" in cond:
-        val = cond.split("==")
-        opt = operator.eq
-    elif "!=" in cond:
-        val = cond.split("!=")
-        opt = operator.ne
-    elif "<=" in cond:
-        val = cond.split("<=")
-        opt = operator.le
-    elif ">=" in cond:
-        val = cond.split(">=")
-        opt = operator.ge
-    elif ">" in cond:
-        val = cond.split(">")
-        opt = operator.gt
-    elif "<" in cond:
-        val = cond.split("<")
-        opt = operator.lt
-    else:
-        return True
-
-    # stripped string
-    cmp = val[1].strip()
-
-    if "OSVersion" in val[0]:
-        keys = key.split(".")
-        cmps = cmp.split(".")
-        idx = -1
-        for c in cmps:
-            idx = idx + 1
-            if (idx > 0):
-                c = float(f"0.{c}")
-                k = float(f"0.{keys[idx]}")
-            else:
-                c = int(c)
-                k = int(keys[idx])
-
-            if opt(k, c) is not True:
-                return False
-
-    if isinstance(key, list):
-        return cmp in key
-
-    return opt(key, cmp)
-
-
-def test_and(str: str, osProc: str, osver: str, langs: list[str]) -> bool:
-    """Check AND (&&) test result"""
-    conds = str.split("&&")
-    for c in conds:
-        if "OSProcessorFamily" in c:
-            if do_test(c, osProc) is not True:
-                return False
-
-        if "OSVersion" in c:
-            if do_test(c, osver) is not True:
-                return False
-
-        if "installLanguage" in c:
-            if "all" in langs:
-                return True
-
-            if do_test(c, langs) is not True:
-                return False
-
-    return True
-
-
-def test_or(str: str, osProc: str, osver: str, langs: list[str]) -> bool:
-    """Check OR (||) test result"""
-    conds = str.split("||")
-    for c in conds:
-        if "OSProcessorFamily" in c:
-            if do_test(c, osProc) is True:
-                return True
-
-        if "OSVersion" in c:
-            if do_test(c, osver) is True:
-                return True
-
-        if "installLanguage" in c:
-            if "all" in langs:
-                return True
-
-            if do_test(c, langs) is True:
-                return True
-
-    return False
-
-
-def condition_filter(pkgJson: dict, langs: list[str]) -> dict:
-    """Filter packages by condition statements"""
-    osver = cfg["osVersion"]
-    osProc = "64-bit"
-    if cfg["reqAppPlatform"] == "win32":
-        osProc = "32-bit"
-
-    packages = pkgJson["Packages"]["Package"]
-
-    newPkgs = []
-    for pkg in packages:
-        # append_file("conditions.txt", pkg.get("Condition"))
-        # continue
-
-        if "Condition" in pkg:
-            conds = pkg.get("Condition")
-            if "||" in conds:
-                if test_or(conds, osProc, osver, langs) == True:
-                    newPkgs.append(pkg)
-            else:
-                if test_and(conds, osProc, osver, langs) == True:
-                    newPkgs.append(pkg)
-
-        # premiere pro/media encoder
-        elif "-esl_lp_" in pkg["PackageName"]:
-            if "all" in langs or "mul" in langs:
-                newPkgs.append(pkg)
-            else:
-                app, pproLang = pkg["PackageName"].split("-")
-                pproLang = pproLang.replace("esl_lp_", "")
-                for l in langs:
-                    main, locale = l.split("_")
-                    if main == pproLang:
-                        newPkgs.append(pkg)
-                    # for china languages
-                    if main == "zh":
-                        if pproLang == "cmn" or pproLang == "yue":
-                            newPkgs.append(pkg)
-
-        else:
-            newPkgs.append(pkg)
-
-    pkgJson["Packages"]["Package"] = newPkgs
-
-    return pkgJson
-
-
-def module_filter(pkgJson: dict) -> dict:
-    """Rebuild module for selected packages"""
-    if "Modules" in pkgJson:
-        packageNames = []
-        for names in pkgJson["Packages"]["Package"]:
-            packageNames.append(names["PackageName"])
-
-        allModules = pkgJson["Modules"]["Module"]
-        newModules = []
-        for module in allModules:
-            refPackage = module["ReferencePackages"]["ReferencePackage"]
-            for names in refPackage:
-                if names in packageNames:
-                    newModules.append(module)
-
-        pkgJson["Modules"]["Module"] = newModules
-    return pkgJson
-
-
-def get_package_url(pkgJson: dict) -> list[str]:
-    """Get package count and download url"""
-    count = core = 0
-    pkgUrl = []
-    for pkg in pkgJson["Packages"]["Package"]:
-        count += 1
-        pkgUrl.append(pkg["Path"])
-        if pkg.get("Type") == "core":
-            core += 1
-
-    print(f"\n{core} core and {count - core} none-core packages to download.")
-
-    return pkgUrl
-
-
-def package_filter(pkgJson: dict, lang: list[str]):
-    """Filter and rebuild packages by conditions and languages"""
-
-    # filter unused languages data
-    pkgJson = language_filter(pkgJson, lang)
-
-    # filter by conditions string
-    pkgJson = condition_filter(pkgJson, lang)
-
-    # filter unused module
-    pkgJson = module_filter(pkgJson)
-
-    # get package urls
-    pkgUrl = get_package_url(pkgJson)
-
-    return pkgJson, pkgUrl
-
-
-def package_download(url: str, destDir: str, code: str, ver: str, name=None) -> None:
-    """Download a product package"""
-    if not name:
-        name = os.path.basename(url)
-    print("\n[{}_{}] Downloading {}".format(code, ver, name))
-    download_file(url, destDir)
-
-
-def get_appjson(prodInfo: list) -> dict:
-    """Download package json file"""
-    if "appType" in prodInfo and prodInfo["appType"] == "dep":
-        dep_data = list(prodInfo["versions"].values())
-        firstItem = dep_data[0]
-        appGuid = firstItem["buildGuid"]
-    else:
-        appGuid = prodInfo["buildGuid"]
-
-    """Retrieve JSON."""
-    headers = ADOBE_REQ_HEADERS.copy()
-    headers["x-adobe-build-guid"] = appGuid
-
-    print("\nDownloading Application.json file ...")
-    #fileName = prodInfo["sapCode"] + "_Application.json"
-    return download_json(ADOBE_APPLICATION_JSON_URL, headers)
-
-
-def xml_langs_list(langRoot, langList):
-    for lg in langList:
-        if isinstance(lg, dict):
-            lg = lg["locale"]
-
-        for key, val in dict({"Language": ""}).items():
-            child = ET.Element(key)
-            child.set("locale", lg)
-            langRoot.append(child)
-
-
-def write_driver_xml(pkgJson: dict, pkgDir: str, reqLang: list[str]) -> None:
-    """Generate Diver.xml and save to product dir"""
-    driverInfo = ET.Element("DriverInfo")
-    productInfo = ET.SubElement(driverInfo, "ProductInfo")
-    for key, val in dict(
-        {
-            "Name": "Adobe {}".format(pkgJson["Name"]),
-            "SAPCode": pkgJson["SAPCode"],
-            "CodexVersion": pkgJson["CodexVersion"],
-            "BaseVersion": pkgJson["BaseVersion"],
-            "Platform": pkgJson["Platform"],
-            "EsdDirectory": (os.path.join("./", pkgJson["SAPCode"])),
-        }
-    ).items():
-        child = ET.Element(key)
-        child.text = str(val)
-        productInfo.append(child)
-
-    if "Dependencies" in pkgJson:
-        depRoot = ET.SubElement(productInfo, "Dependencies")
-        for d in pkgJson["Dependencies"]["Dependency"]:
-            deps = ET.Element("Dependency")
-            for key, val in dict(
-                {
-                    "SAPCode": d["SAPCode"],
-                    "BaseVersion": d["BaseVersion"],
-                    "EsdDirectory": (os.path.join("./", d["SAPCode"])),
-                }
-            ).items():
-                child = ET.Element(key)
-                child.text = str(val)
-                deps.append(child)
-            depRoot.append(deps)
-
-    # for url > v5
-    if "IsNonCCProduct" in pkgJson and "IsNglEnabled" in pkgJson:
-        for key, val in dict(
-            {
-                "IsNonCCProduct": pkgJson["IsNonCCProduct"],
-                "IsNglEnabled": True if "NglLicensingInfo" in pkgJson else False,
-            }
-        ).items():
-            child = ET.Element(key)
-            child.text = str(val)
-            productInfo.append(child)
-
-    langRoot = ET.SubElement(productInfo, "SupportedLanguages")
-
-    # for mul only apps (AME, etc)
-    availLoc = pkgJson["SupportedLanguages"]["Language"]
-    if reqLang[0] not in ["mul", "all"]:
-        xml_langs_list(langRoot, reqLang)
-
-    elif availLoc[0]["locale"] != "mul":
-        xml_langs_list(langRoot, availLoc)
-
-    # suppress error on dep package download
-    if "MinimumSupportedClientVersion" in pkgJson and "HDBuilderVersion" in pkgJson:
-        for key, val in dict(
-            {
-                "MinimumSupportedClientVersion": pkgJson["MinimumSupportedClientVersion"],
-                "HDBuilderVersion": pkgJson["HDBuilderVersion"],
-            }
-        ).items():
-            child = ET.Element(key)
-            child.text = str(val)
-            productInfo.append(child)
-
-    if pkgJson["SAPCode"] == "LTRM":
-        requestInfo = ET.SubElement(driverInfo, "RequestInfo")
-        reqSub = ET.SubElement(requestInfo, "IsEnterpriseDeployment")
-        reqSub.text = "true"
-
-    tree = ET.ElementTree(driverInfo)
-    ET.indent(tree, space="    ", level=0)
-
-    fileName = pkgJson["SAPCode"] + "-" + "Driver.xml"
-    xml_file = os.path.join(pkgDir, fileName)
-    tree.write(xml_file, encoding="utf-8", xml_declaration=True)
-
-
-def product_download(prodInfo: list, allProducts: dict, reqLang: list) -> None:
-    """Download product related packages"""
-    sapCode = prodInfo["sapCode"]
-
-    # create product packages dir
-    pkgDir = os.path.join(cfg['productDir'], sapCode)
-    os.makedirs(pkgDir, exist_ok=True)
-
-    appJsonData = get_appjson(prodInfo)
-
-    # filter out unused packages and resource urls
-    appJsonData, urls = package_filter(appJsonData, reqLang)
-
-    # download packages
-    cdn = appJsonData["Cdn"]["Secure"]
-    version = appJsonData["ProductVersion"]
-
-    if allProducts[sapCode]["appType"] == "app":
-        if appJsonData.get("AddRemoveInfo"):
-            appName = appJsonData["AddRemoveInfo"]["DisplayName"]["Language"][0]["value"]
-        else:
-            appName = "Adobe " + appJsonData.get("FamilyName")
-
-        print(f"\nDownloading packages for {appName}, version-{version}")
-
-        print("\nCreating Driver.xml file...")
-        write_driver_xml(appJsonData, cfg['productDir'], reqLang)
-
-    print("\nCreating Application.json file...")
-    create_json(os.path.join(pkgDir, "Application.json"), appJsonData)
-
-    for url in urls:
-        url = cdn + url
-
-        package_download(url, pkgDir, sapCode, version)
-
-    if "Dependencies" in appJsonData:
-        print("\nDownloading dependency packages...")
-        for dependency in appJsonData["Dependencies"]["Dependency"]:
-            depSap = dependency["SAPCode"]
-            depPackage = allProducts.get(depSap)
-
-            product_download(depPackage, allProducts, reqLang)
+def product_download(prodInfo: dict, allProducts: dict, reqLang: list, seen: set) -> None:
+    """Download product and dependency packages (shared dependencies only once per run)"""
+    units = P.resolve(ctx, allProducts, prodInfo, reqLang, reporter, seen=seen)
+    P.download_units(ctx, units, {prodInfo["sapCode"]: reqLang}, reporter)
 
 
 def download_acrobat(prodInfo, toDown):
     """Download acrobat installer or updates"""
-    url = cfg['cdn'] + prodInfo["manifestURL"]
-
     print("\nDownloading manifest.xml ...")
-    manifest = download_xml(url, ADOBE_REQ_HEADERS)
-
-    # check available products
-    assetList = manifest.findall("./asset_list/asset")
-    productList = {}
-    prodNum = 0
-    availNums = []
-    full = None
-    for asset in assetList:
-        prodNum += 1
-        availNums.append(str(prodNum))
-        assetPath = asset.find("./asset_path").text
-        baseVersion = asset.find(".//baseVersion")
-        if baseVersion is not None:
-            baseVersion = baseVersion.text
-        else:
-            full = str(prodNum)
-
-        productList[str(prodNum)] = {
-            "assetName": os.path.basename(assetPath),
-            "assetSize": asset.find("./asset_size").text,
-            "assetPath": assetPath,
-            "baseVersion": baseVersion,
-        }
+    assets = P.acrobat_assets(ctx, prodInfo)
+    full = next((str(n) for n, a in enumerate(assets, 1) if a["baseVersion"] is None), None)
 
     # select product to download
-    selectedCode = None
-    if len(toDown) > 1:
-        selectedCode = full
+    selectedCode = full if len(toDown) > 1 else None
 
     while selectedCode is None:
         print("\nAvailable downloads\n")
-        for n, p in productList.items():
+        for n, p in enumerate(assets, 1):
+            pad = (35 - len(p["assetName"])) * " "
             if p["baseVersion"] is None:
-                full = n
-                print(
-                    "{}. {}{} Full Installer".format(
-                        n, p["assetName"], (35 - len(p["assetName"])) * " "
-                    )
-                )
+                print(f"{n}. {p['assetName']}{pad} Full Installer")
             else:
-                print(
-                    "{}. {}{} Update package for version {}".format(
-                        n,
-                        p["assetName"],
-                        (35 - len(p["assetName"])) * " ",
-                        p["baseVersion"],
-                    )
-                )
+                print(f"{n}. {p['assetName']}{pad} Update package for version {p['baseVersion']}")
 
         val = input(
             "\nPlease enter the number from the list above or full installer: "
         ) or full
 
-        if val in availNums:
+        if val and val.isdigit() and 1 <= int(val) <= len(assets):
             selectedCode = val
-        elif val == "":
+        elif not val:
             print("No product selected! Please use a value from the list above.")
         else:
             print(f"{val} is not available! Please check your input.")
 
-    aproDir = os.path.join(cfg["productDir"], "APRO")
-    os.makedirs(aproDir, exist_ok=True)
-
-    assetPath = productList[selectedCode]["assetPath"]
-
     print("\nDownloading Adobe Acrobat v. {} for {}...".format(
         prodInfo["productVersion"], prodInfo["appPlatform"]))
 
-    download_file(assetPath, aproDir)
+    P.download_acrobat(ctx, assets[int(selectedCode) - 1], reporter)
 
 
 def run_ccdl(allProducts: dict) -> None:
     """Run Main execution."""
     toDown = download_list(allProducts)
+    seen = set()
 
     for sapCode in toDown:
         product = allProducts.get(sapCode)
 
-        batch = False
-        if len(toDown) > 1:
-            # select app by version
-            batch = True
-
-        prodInfo = select_app_version(product, batch)
+        # batch download picks the latest version
+        prodInfo = select_app_version(product, len(toDown) > 1)
 
         # language select
-        appLangs = prodInfo["supportedLanguages"]
-        installLanguage = install_language(appLangs)
+        installLanguage = install_language(prodInfo["supportedLanguages"])
 
-        if "productIcons" in prodInfo:
-            download_icons(prodInfo)
+        if ctx.icons and prodInfo["productIcons"]:
+            print("\nDownloading product icons...\n")
+            P.download_icons(ctx, prodInfo, reporter)
 
         # download by manifest url
         if sapCode == "APRO":
             download_acrobat(prodInfo, toDown)
             continue
 
-        product_download(prodInfo, allProducts, installLanguage)
+        product_download(prodInfo, allProducts, installLanguage, seen)
 
 
 if __name__ == "__main__":
     show_info(SCRIPT_NAME, VERSION_STR, 6, "=")
 
-    # get and set configuration
-    cfg = set_config()
+    try:
+        # get and set configuration
+        cfg, ctx = set_config()
 
-    # get available products
-    allProducts = get_products(cfg)
+        # get available products
+        print("\nDownloading all available products...")
+        allProducts = get_products(ctx, reporter)
 
-    while True:
-        try:
+        while True:
             # run main program
             run_ccdl(allProducts)
 
@@ -1257,6 +525,8 @@ if __name__ == "__main__":
                 print("Bye!")
                 break
 
-        except KeyboardInterrupt:
-            print("\nTerminated by user")
-            sys.exit()
+    except KeyboardInterrupt:
+        print("\nTerminated by user")
+        sys.exit()
+    except PackagerError as e:
+        sys.exit(f"\n{e}")
