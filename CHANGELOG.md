@@ -1,3 +1,10 @@
+## version 2.0
+1. Add GUI (gui.py) and a portable Windows app build (build_exe.py).
+2. Set-up.exe is chosen automatically from the bundled versions Adobe still supports.
+3. Resume and retry interrupted downloads.
+4. Shared core/ module for GUI and command-line scripts.
+5. Fix OS version conditions and repeated dependency downloads.
+
 ## version 1.2
 1. Add Suite builder.
 2. Change code styles
